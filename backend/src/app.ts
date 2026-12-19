@@ -1,7 +1,9 @@
+import { PredictionDatabaseBusy, runPredictionTransaction } from "./services/predictionTransaction";
+import { databaseNow, lockEvent, oddsEligible, settlementOdds, tryRefreshOdds, updateLockedOdds, validOdds } from "./services/oddsService";
 import express from "express";
 import cors from "cors";
 import cookieParser from "cookie-parser";
-import { PrismaClient } from "@prisma/client";
+import prisma from "./lib/prisma";
 import { calculatePredictionResult } from "./utils/calculatePredictionResult";
 import { calculateEventScore } from "./utils/calculateEventScore";
 import { normalizeEmail } from "./utils/normalizeEmail";
@@ -41,9 +43,20 @@ const MAX_EVENT_POINTS = 100;
 const MAX_FIGHT_POINTS = 50;
 
 const app = express();
-const prisma = new PrismaClient();
 
-// TODO: 本番Deploy先のReverse Proxy構成確定後、trust proxyを必要な範囲だけ設定する
+const trustProxyHops = process.env.TRUST_PROXY_HOPS;
+
+if (process.env.NODE_ENV === "production" && trustProxyHops) {
+  const hops = Number(trustProxyHops);
+
+  if (!Number.isInteger(hops) || hops < 1) {
+    throw new Error(
+      "TRUST_PROXY_HOPS must be a positive integer when configured.",
+    );
+  }
+
+  app.set("trust proxy", hops);
+}
 
 const sendError = (
   res: express.Response,
@@ -679,6 +692,9 @@ app.get("/", (req, res) => {
   res.send("Fight Predict API");
 });
 
+app.get("/health", (_req, res) => {
+  res.status(200).json({ status: "ok" });
+});
 
 // ==============================
 // 大会一覧取得
@@ -733,6 +749,12 @@ app.get("/events", async (req, res) => {
 app.get("/events/:id", async (req, res) => {
   const eventId = Number(req.params.id);
 
+  if (!Number.isSafeInteger(eventId) || eventId <= 0) {
+    return sendError(res, 400, "Invalid event ID");
+  }
+  const refreshed = await tryRefreshOdds(eventId);
+  const now = await databaseNow();
+
   const event = await prisma.event.findUnique({
     where: {
       id: eventId,
@@ -749,6 +771,7 @@ app.get("/events/:id", async (req, res) => {
     where: {
       eventId: eventId,
     },
+    include: { odds: true },
     orderBy: {
       id: "asc",
     },
@@ -784,6 +807,16 @@ app.get("/events/:id", async (req, res) => {
         },
       }) : null;
 
+      const row = fight.odds;
+      const valid = validOdds(fight, row, event.oddsFinalizedAt);
+      const oddsStatus = !event.oddsManaged ? "legacy"
+        : !oddsEligible(fight) ? "excluded"
+        : event.oddsFinalizedAt ? (valid ? "finalized" : "error")
+        : now >= event.deadline ? "pending"
+        : !refreshed ? "error"
+        : "provisional";
+      const showOdds = oddsStatus === "finalized" || oddsStatus === "provisional";
+
       return {
         id: fight.id,
         fightOrder: fight.fightOrder,
@@ -792,8 +825,10 @@ app.get("/events/:id", async (req, res) => {
         playerName2: fighter2?.name,
         playerId1: fight.fighter1Id,
         playerId2: fight.fighter2Id,
-        odds1: 1.80,
-        odds2: 2.10,
+        oddsStatus,
+        predictionAllowed: !fight.oddsExcluded && fight.status === "scheduled" && fight.fighter2Id !== null,
+        odds1: oddsStatus === "legacy" ? 1.80 : showOdds ? (valid ? row.multiplier1 / 100 : 2) : null,
+        odds2: oddsStatus === "legacy" ? 2.10 : showOdds ? (valid ? row.multiplier2 / 100 : 2) : null,
       };
     }
   ));
@@ -804,6 +839,8 @@ app.get("/events/:id", async (req, res) => {
       date: event.date,
       deadline: event.deadline,
       matches,
+    oddsFinalizedAt: event.oddsFinalizedAt,
+    oddsManaged: event.oddsManaged,
   });
 });
 
@@ -895,7 +932,7 @@ app.post("/predictions", requireAuth, async (req, res) => {
   }
 
   try {
-    const savedPredictions = await prisma.$transaction(
+    const savedPredictions = await runPredictionTransaction(
       async (tx) => {
         // 対象Fightを最初に取得し、Eventを特定する。
         // この取得結果はロック取得後に必ず再取得・再検証する。
@@ -940,23 +977,10 @@ app.post("/predictions", requireAuth, async (req, res) => {
         }
 
         /*
-         * SQLiteではinteractive transaction開始だけでは
-         * write lockを取得しない。
-         *
-         * Eventの値を変更しないno-op UPDATEを最初の書き込みとして
-         * 実行し、最新状態の検証前にwrite lockを取得する。
-         *
-         * 現行EventにはupdatedAtおよびUPDATE triggerがないことを
-         * Phase 3-F-1fで確認済み。
+         * Prisma SQLite の BEGIN IMMEDIATE に加え、対象の Event 行を
+         * no-op UPDATE で確認する。以後の状態判定は同じトランザクションで行う。
          */
-        const lockCount = await tx.$executeRawUnsafe(
-          `
-          UPDATE "Event"
-          SET "name" = "name"
-          WHERE "id" = ?
-          `,
-          eventId
-        );
+        const lockCount = await lockEvent(tx, eventId);
 
         if (lockCount !== 1) {
           throw new PredictionSaveError({
@@ -1037,7 +1061,7 @@ app.post("/predictions", requireAuth, async (req, res) => {
             event.deadline.getTime()
           );
 
-        if (deadlineOpenRows[0]?.isOpen !== BigInt(1)) {
+        if (event.oddsFinalizedAt || deadlineOpenRows[0]?.isOpen !== BigInt(1)) {
           throw new PredictionSaveError({
             status: 403,
             code: "PREDICTION_DEADLINE_PASSED",
@@ -1059,7 +1083,7 @@ app.post("/predictions", requireAuth, async (req, res) => {
             });
           }
 
-          if (fight.status !== "scheduled") {
+          if (fight.status !== "scheduled" || fight.oddsExcluded) {
             throw new PredictionSaveError({
               status: 409,
               code: "FIGHT_NOT_OPEN_FOR_PREDICTION",
@@ -1269,6 +1293,13 @@ app.post("/predictions", requireAuth, async (req, res) => {
           );
         }
 
+        if (await databaseNow(tx) >= event.deadline) {
+          throw new PredictionSaveError({
+            status: 403,
+            code: "PREDICTION_DEADLINE_PASSED",
+            message: "Prediction deadline has passed",
+          });
+        }
         return orderedSavedPredictions;
       }
     );
@@ -1279,6 +1310,14 @@ app.post("/predictions", requireAuth, async (req, res) => {
       result: savedPredictions,
     });
   } catch (error) {
+    if (error instanceof PredictionDatabaseBusy) {
+      return res.set("Retry-After", "1").status(503).json({
+        success: false,
+        code: "PREDICTION_DATABASE_BUSY",
+        message: "Predictions were not written. Please retry.",
+      });
+    }
+
     if (error instanceof PredictionSaveError) {
       return res.status(error.status).json({
         success: false,
@@ -1511,16 +1550,22 @@ app.patch(
       }
     }
 
-    const updatedFight = await prisma.fight.update({
-      where: {
-        id: fightId,
-      },
-      data: {
-        status,
-        winnerId: winnerId ?? null,
-        method: method ?? null,
-      },
+    const updatedFight = await prisma.$transaction(async (tx) => {
+      await lockEvent(tx, fight.eventId);
+      const latest = await tx.fight.findUnique({ where: { id: fightId } });
+      if (!latest || latest.fighter1Id !== fight.fighter1Id || latest.fighter2Id !== fight.fighter2Id ||
+          latest.status !== fight.status || latest.cancelReason !== fight.cancelReason ||
+          latest.winnerId !== fight.winnerId || latest.method !== fight.method) return null;
+      if (latest.cancelReason === "REPLACED_BEFORE_DEADLINE" || latest.cancelReason === "REPLACED_AFTER_DEADLINE") return null;
+      const event = await tx.event.findUniqueOrThrow({ where: { id: fight.eventId } });
+      const now = await databaseNow(tx);
+      if (now >= event.deadline) await updateLockedOdds(tx, event, now);
+      return tx.fight.update({
+        where: { id: fightId },
+        data: { status, winnerId: winnerId ?? null, method: method ?? null },
+      });
     });
+    if (!updatedFight) return sendError(res, 409, "Fight changed or has been replaced");
 
     return res.status(200).json({
       success: true,
@@ -1552,8 +1597,13 @@ app.get("/predictions/:id/result", async (req, res) => {
     return sendError(res, 404, "Prediction not found");
   }
 
+  await tryRefreshOdds((await prisma.fight.findUniqueOrThrow({
+    where: { id: prediction.fightId }, select: { eventId: true },
+  })).eventId);
+
   // 対象Fightを取得
   const fight = await prisma.fight.findUnique({
+    include: { event: true, odds: true },
     where: {
       id: prediction.fightId,
     },
@@ -1574,7 +1624,8 @@ app.get("/predictions/:id/result", async (req, res) => {
   const predictionResult = calculatePredictionResult(
     prediction,
     fight,
-    fightPredictions
+    fightPredictions,
+    settlementOdds(fight.event, [fight])?.(fight.id, prediction.predictedWinnerId)
   );
 
   return res.status(200).json({
@@ -1600,6 +1651,8 @@ app.get("/events/:eventId/users/:userId/score", async (req, res) => {
     return sendError(res, 400, "Invalid user ID");
   }
 
+  await tryRefreshOdds(eventId);
+
   // Eventの存在確認
   const event = await prisma.event.findUnique({
     where: {
@@ -1624,6 +1677,7 @@ app.get("/events/:eventId/users/:userId/score", async (req, res) => {
 
   // 対象Eventに含まれるFightを取得
   const eventFights = await prisma.fight.findMany({
+    include: { odds: true },
     where: {
       eventId,
     },
@@ -1654,7 +1708,8 @@ app.get("/events/:eventId/users/:userId/score", async (req, res) => {
   const eventScore = calculateEventScore(
     userPredictions,
     eventFights,
-    allEventPredictions
+    allEventPredictions,
+    settlementOdds(event, eventFights)
   );
 
   return res.status(200).json({
@@ -1690,8 +1745,11 @@ app.get("/rankings", async (_req, res) => {
   const settledEvents = [];
 
   // Eventごとに全Fightが確定しているか確認
-  for (const event of events) {
+  for (const listed of events) {
+    if (listed.oddsManaged) await tryRefreshOdds(listed.id);
+    const event = await prisma.event.findUniqueOrThrow({ where: { id: listed.id } });
     const fights = await prisma.fight.findMany({
+      include: { odds: true },
       where: {
         eventId: event.id,
       },
@@ -1702,10 +1760,12 @@ app.get("/rankings", async (_req, res) => {
       continue;
     }
 
-    const isSettled = isEventSettled(fights);
+    const oddsReady = !event.oddsManaged || (event.oddsFinalizedAt !== null &&
+      fights.every((fight) => !oddsEligible(fight) || validOdds(fight, fight.odds, event.oddsFinalizedAt)));
+    const isSettled = oddsReady && isEventSettled(fights);
 
     if (isSettled) {
-      settledEvents.push(event);
+      settledEvents.push({ ...event, fights });
     }
 
     // 直近3Eventが見つかった時点で終了
@@ -1714,17 +1774,8 @@ app.get("/rankings", async (_req, res) => {
     }
   }
 
-  // ランキング対象EventのIDを取得
-  const targetEventIds = settledEvents.map((event) => event.id);
-
-  // 対象Eventに含まれるFightを取得
-  const targetFights = await prisma.fight.findMany({
-    where: {
-      eventId: {
-        in: targetEventIds,
-      },
-    },
-  });
+  // 同じFightスナップショットで対象判定と精算を行う。
+  const targetFights = settledEvents.flatMap((event) => event.fights);
 
   const targetFightIds = targetFights.map((fight) => fight.id);
 
@@ -1773,10 +1824,7 @@ app.get("/rankings", async (_req, res) => {
     const eventScores = [];
 
     for (const event of settledEvents) {
-      // 対象EventのFightを取得
-      const eventFights = targetFights.filter(
-        (fight) => fight.eventId === event.id
-      );
+      const eventFights = event.fights;
 
       const eventFightIds = eventFights.map(
         (fight) => fight.id
@@ -1809,14 +1857,18 @@ app.get("/rankings", async (_req, res) => {
       const eventScore = calculateEventScore(
         userPredictions,
         eventFights,
-        allEventPredictions
+        allEventPredictions,
+        settlementOdds(event, eventFights)
       );
 
+      if (eventScore.totalEarnedPoint === null) break;
       eventScores.push({
         eventId: event.id,
-        earnedPoint: eventScore.totalEarnedPoint ?? 0,
+        earnedPoint: eventScore.totalEarnedPoint,
       });
     }
+
+    if (eventScores.length !== settledEvents.length) continue;
 
     // 3Event分の獲得ポイントを合計
     const totalEarnedPoint =

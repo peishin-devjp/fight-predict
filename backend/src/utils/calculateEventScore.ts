@@ -25,7 +25,8 @@ export type EventScoreResult = {
 export const calculateEventScore = (
   userPredictions: PredictionForEventScore[],
   eventFights: FightForEventScore[],
-  allEventPredictions: PredictionForEventScore[]
+  allEventPredictions: PredictionForEventScore[],
+  fixedOdds?: (fightId: number, fighterId: number) => { supportRate: number; multiplierHundredths: number } | null
 ): EventScoreResult => {
   // Predictionごとの結果を計算
   const predictionResults = userPredictions.map((prediction) => {
@@ -48,12 +49,14 @@ export const calculateEventScore = (
     return calculatePredictionResult(
       prediction,
       fight,
-      fightPredictions
+      fightPredictions,
+      fixedOdds?.(fight.id, prediction.predictedWinnerId)
     );
   });
 
   // Event内の全Fightが確定しているか判定
-  const isSettled = isEventSettled(eventFights);
+  const isSettled = isEventSettled(eventFights) &&
+    predictionResults.every((result) => result.result !== "NOT_SETTLED");
 
   if (!isSettled) {
     return {
