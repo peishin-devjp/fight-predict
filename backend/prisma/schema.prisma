@@ -57,6 +57,9 @@ model Event {
   date       DateTime
   deadline   DateTime
   createdAt  DateTime @default(now())
+  oddsManaged Boolean @default(false)
+  oddsUpdatedAt DateTime?
+  oddsFinalizedAt DateTime?
   fights    Fight[]
 }
 
@@ -78,6 +81,8 @@ model Fight {
   winner     Fighter?    @relation("FightWinner", fields: [winnerId], references: [id])
 
   predictions Prediction[]
+  oddsExcluded Boolean @default(false)
+  odds FightOdds?
 
   createdAt DateTime @default(now())
   @@unique([eventId, fightOrder])
@@ -91,6 +96,8 @@ model Fighter {
   fightsAsFighter1 Fight[] @relation("FightFighter1")
   fightsAsFighter2 Fight[] @relation("FightFighter2")
   wonFights        Fight[] @relation("FightWinner")
+  oddsAsFighter1 FightOdds[] @relation("OddsFighter1")
+  oddsAsFighter2 FightOdds[] @relation("OddsFighter2")
 }
 
 model Session {
@@ -136,4 +143,18 @@ model Prediction {
   fight Fight @relation(fields: [fightId], references: [id], onDelete: Restrict, onUpdate: Cascade)
 
   @@unique([userId, fightId])
+}
+model FightOdds {
+  fightId Int @id
+  fighter1Id Int
+  fighter2Id Int
+  supporterCount1 Int
+  supporterCount2 Int
+  multiplier1 Int
+  multiplier2 Int
+  updatedAt DateTime
+
+  fight Fight @relation(fields: [fightId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  fighter1 Fighter @relation("OddsFighter1", fields: [fighter1Id], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  fighter2 Fighter @relation("OddsFighter2", fields: [fighter2Id], references: [id], onDelete: Restrict, onUpdate: Restrict)
 }

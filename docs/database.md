@@ -1,279 +1,43 @@
 # DB設計
 
-## 設計方針
+SQLiteをPrismaで利用する。C-1fは既存データとIDを維持する追加型Migration `20261213000000_c1f_odds` で導入する。
 
-MVPでは必要最小限のテーブルのみ作成する。
+## ユーザーと認証
 
-ランキング用テーブルは作成せず、予想データ・試合結果などから都度計算して表示する。
+- `User` は一意な `email`、`name`、nullableの `passwordHash` と `emailVerifiedAt`、`role`、`createdAt` を持つ。平文パスワード列は設けない。
+- `Session`、`EmailVerificationToken`、`PasswordResetToken` は一意な `tokenHash`、`userId`、`expiresAt`、`createdAt` を持ち、関連ユーザー削除時に連動して削除する。メール確認と再設定のトークンはそれぞれ `userId` も一意。
 
-現時点の主要テーブルは以下とする。
+## 大会・試合・予想
 
--   `User`：ユーザー
--   `Fighter`：選手
--   `Event`：大会
--   `Fight`：試合
--   `Prediction`：予想
--   `Odds`：オッズ
+- `Event` は `name`、開催日 `date`、締切 `deadline`、`createdAt` を持つ。`oddsManaged=false` は旧方式、`true` は新方式。Migration後も既存大会は旧方式で、新規大会は管理CLIが新方式として作成する。作成後の方式変更はDBで禁止する。
+- 新方式の `Event.oddsUpdatedAt` は倍率の更新日時、`oddsFinalizedAt` は大会の確定日時。どちらも初期値はnullで、確定時に同じ時刻を保存する。確定後は両日時と締切を変更できない。
+- `Fighter` は `name` と `createdAt` を持ち、試合の各選手・勝者と倍率行から参照される。
+- `Fight` は `eventId`、`fighter1Id`、nullableの `fighter2Id` と `fightOrder` を持つ。`eventId` と `fightOrder` の組は一意。順序変更で `id` は変わらない。新方式で締切後に追加する代替試合には `oddsExcluded=true` を設定する。
+- 試合結果は `status`（`scheduled`、`finished`、`draw`、`no_contest`、`cancelled`）、nullableの `winnerId` と `method`（`decision`、`finish`）で管理する。`cancelReason` は物理列 `CancelReason` に対応し、`STANDARD`、`REPLACED_BEFORE_DEADLINE`、`REPLACED_AFTER_DEADLINE` を区別する。
+- `Prediction` は `userId`、`fightId`、`predictedWinnerId`、`point`、`createdAt` を持つ。`userId` と `fightId` の組は一意。勝者候補と配分の妥当性は保存APIが確認する。
 
-------------------------------------------------------------------------
+## FightOdds
 
-# User（ユーザー）
+`fightId` が主キーで1試合につき最大1行。試合と両選手を外部キーで参照し、選手は互いに異なる。`supporterCount1`・`supporterCount2` は非負整数、`multiplier1`・`multiplier2` は倍率の100倍を格納する105〜450の整数で、`updatedAt` は更新日時。
 
-## 用途
+MigrationのCHECK制約とトリガーで倍率範囲、選手の一致、確定状態との整合性を検証する。暫定・確定処理は大会単位のトランザクションで行う。確定時に全対象試合の倍率行、選手ID、更新日時を照合し、確定後の倍率行の追加・変更・削除を拒否する。締切後は選手の直接変更など、対象カードを変える更新からも保護する。通常キャンセルや締切後の置換は締切時点の対象カードを保持する。
 
-ユーザー情報を管理する。
+倍率の欠損や不整合が検出された場合は対象の精算とランキング掲載を保留する。旧方式の大会は確定倍率行を要求せず、既存精算を維持する。ランキングは対象大会と予想から算出する。
 
-## 主なデータ
+## 運用
 
--   `id`：ユーザーID
--   `name`：ユーザー名
--   `email`：メールアドレス
--   `password`：パスワード
--   `createdAt`：登録日時
+締切後に管理CLIの「Odds status / retry」で確定日時と欠損試合IDを確認する。未確定大会は安全に再処理できる。確定済み倍率は上書きしない。
 
-------------------------------------------------------------------------
+### C-1f 適用前のバックアップを復旧する場合
 
-# Fighter（選手）
+C-1f 直前の隔離環境の検証基準は commit `61f68161aec7c15371880ecb9b01040004501146` の `backend/prisma/schema.prisma` と `backend/prisma/migrations/`（12件、最終 `20261021125043_add_fight_event_fk`）である。実際のバックアップに別の変更履歴がある場合は、取得時の配布コミット、スキーマ、完了済みMigration一覧を確認し、その組み合わせを使用する。現行には `20261213000000_c1f_odds` が追加される。復元検証器は完了済みMigrationとコード側の一覧の完全一致を要求する。
 
-## 用途
+1. バックアップ原本を保全し、サイズとSHA-256を記録する。原本へMigrationを適用しない。
+2. 復旧候補を旧版と一致するスキーマとMigration一覧で検証する。ハッシュ、サイズ、SQLite整合性、必要テーブル、Migrationの完了状態を確認する。
+3. 保全した原本から別の作業コピーを作り、適用前の件数・ID・関連・代表得点を記録する。
+4. 作業コピーに、現行版が要求する追加Migrationを適用する。
+5. 作業コピーのサイズとSHA-256を採取し、現行版の検証条件で再検証する。
+6. `PRAGMA integrity_check` が `ok`、`PRAGMA foreign_key_check` が0件であること、既存件数・ID・関連・代表得点が維持されることを確認する。新方式データを含むバックアップでは、確定日時、選手ID、支持者数、確定倍率も照合する。原本のSHA-256も再照合する。
+7. すべての検証結果を記録し、承認を受けた後にだけ復旧先を切り替える。
 
-選手情報を管理する。
-
-## 主なデータ
-
--   `id`：選手ID
--   `name`：選手名
--   `createdAt`：登録日時
-
-## Fightとのrelation
-
-FightからFighterへの参照は、役割を区別して管理する。
-
--   選手1（fighter1）
--   選手2（fighter2）
--   勝者（winner）
-
-同じFightとFighterの間に複数のrelationが存在するため、Prismaでは名前付きrelationとして区別する。
-
-※将来的に戦績・所属・階級・表記名などの追加を検討する。
-
-------------------------------------------------------------------------
-
-# Event（大会）
-
-## 用途
-
-大会情報を管理する。
-
-## 主なデータ
-
--   `id`：大会ID
--   `name`：大会名
--   `date`：開催日時
--   `deadline`：予想提出締切日時
--   `createdAt`：登録日時
-
-## 補足
-
-日時はDBではDateTimeとして保持し、画面表示時に日本時間・日本向け形式へ整形する。
-
-------------------------------------------------------------------------
-
-# Fight（試合）
-
-## 用途
-
-大会ごとの試合情報と試合結果を管理する。
-
-## 主なデータ
-
--   `id`：試合ID
--   `eventId`：大会ID
--   `fighter1Id`：選手1のFighter ID
--   `fighter2Id`：選手2のFighter ID
--   `status`：試合ステータス
--   `winnerId`：勝者のFighter ID
--   `method`：勝敗方法
--   `createdAt`：登録日時
-
-※ `status` / `winnerId` / `method` / `winner relation`
-は仕様確定済みで、次のPrisma schema変更で実装予定。
-
-## 試合ステータス（status）
-
-`FightStatus`として以下の5種類で管理する。
-
--   `scheduled`：試合予定・結果未確定
--   `finished`：勝者が決まった試合
--   `draw`：引き分け
--   `no_contest`：ノーコンテスト
--   `cancelled`：試合中止
-
-初期値は`scheduled`とする。
-
-## 勝者（winnerId）
-
-`Fighter`へのrelationとして管理する。
-
--   `finished`：勝者のFighter IDを保持
--   `scheduled`：`null`
--   `draw`：`null`
--   `no_contest`：`null`
--   `cancelled`：`null`
-
-`winnerId`はnullableとする。
-
-`finished`の場合にのみwinnerIdを持つという整合性は、Backend側でもバリデーションする。
-
-## 勝敗方法（method）
-
-`FightMethod`として以下の2種類で管理する。
-
--   `decision`：判定
--   `finish`：KO / TKO / 一本などによる決着
-
-該当しない場合は`null`とするため、`method`はnullableとする。
-
-## Fighterとのrelation
-
-FightからFighterへ以下の3種類のrelationを持つ。
-
--   `fighter1`：`fighter1Id`が参照する選手
--   `fighter2`：`fighter2Id`が参照する選手
--   `winner`：`winnerId`が参照する勝者
-
-同じ2モデル間に複数relationが存在するため、名前付きrelationで区別する。
-
-## ポイント計算との関係
-
--   `finished`かつ予想的中 → 配分ポイント × 難易度倍率
--   `finished`かつ予想外れ → 0pt
--   `draw` / `no_contest` / `cancelled` → 配分ポイントを等倍返却
--   `scheduled` → ポイント計算しない
-
-獲得ポイントは試合ごとに小数第1位までとし、小数第2位を四捨五入する。
-
-大会獲得ポイントは、各試合で端数処理した獲得ポイントの合計とする。
-
-※MVPでは「選手1」「選手2」で管理する。
-将来的に必要であれば「赤コーナー」「青コーナー」への変更を検討する。
-
-------------------------------------------------------------------------
-
-# Prediction（予想）
-
-## 用途
-
-ユーザーが各試合に対して行った勝者予想と配分ポイントを管理する。
-
-## 主なデータ
-
--   `id`：Prediction ID
--   `userId`：ユーザーID
--   `fightId`：試合ID
--   `predictedWinnerId`：予想勝者のFighter ID
--   `point`：配分ポイント
--   `createdAt`：登録日時
-
-## 一意制約
-
-同じユーザーが同じ試合について複数Predictionを持たないよう、`userId + fightId`の組み合わせをuniqueとする。
-
-同じ試合の予想を再確定した場合は、新規レコードを重複作成せず既存Predictionを更新する。
-
-## ポイント配分ルール
-
-MVPでは1大会につき最大100ptを配分する。
-
--   ポイント配分は1pt単位
--   1試合あたり最大50pt
--   1大会の合計は100pt以内
--   100pt未満でも保存可能
--   100ptを必ず使い切る必要はない
--   未使用ポイントは獲得ポイントへ加算しない
--   100pt超過は保存不可
--   全試合へのポイント配分は必須ではない
-
-ポイント制約はFrontendとBackendの両方で確認する。
-
-Frontendでは、1試合50pt超過および大会合計100pt超過についてユーザーへ即時フィードバックし、不要なPOSTを防止する。
-
-Backendでは、APIを直接呼ばれた場合でも1試合50pt以内・同一大会100pt以内を保証し、不正データがDBへ保存されないようデータ整合性を担保する。
-
-------------------------------------------------------------------------
-
-# Odds（オッズ）
-
-## 用途
-
-試合ごとの難易度倍率算出に使用するオッズ情報を管理する。
-
-## 現在の方針
-
-難易度倍率はユーザー全体の予想人数比率を主な材料とする。
-
-配分ポイントは各ユーザー自身の自信度を表すものとし、難易度倍率の算出には使用しない。
-
-サービス初期はユーザー予想データが少ないため、外部情報による補助を検討する。
-
-オッズは大会開始時点で確定させる想定。
-
-具体的な倍率テーブル・補間方法・端数処理は`odds.md`で管理する。
-
-------------------------------------------------------------------------
-
-# 試合結果からランキングまでの流れ
-
-次のマイルストーンでは、以下の流れを実装する。
-
-1.  ユーザーがPredictionを登録
-2.  Fightに試合結果を登録
-3.  `Fight.status`と`winnerId`を基に的中・外れ・返却対象を判定
-4.  Predictionの配分ポイントと難易度倍率から獲得ポイントを計算
-5.  試合ごとに獲得ポイントを小数第1位へ四捨五入
-6.  対象大会の結果を集計
-7.  直近3大会の獲得ポイントを集計してランキングを生成
-
-ランキング自体はDBへ保存せず、必要なデータから都度計算する。
-
-MVPでは的中試合数による追加ボーナスは設けない。
-
-------------------------------------------------------------------------
-
-# MVPで作成しないテーブル
-
-## rankings
-
-ランキング専用テーブルは作成しない。
-
-Prediction・Fightの結果・ポイント計算に必要なデータから、その都度ランキングを生成する。
-
-MVPのランキング対象は直近3大会の合計を基本とする。
-
-## event_predictions
-
-MVPでは作成しない。
-
-大会単位の提出管理や提出日時管理が必要になった場合に追加を検討する。
-
-------------------------------------------------------------------------
-
-# 今後のDB変更予定
-
-次のPrisma schema変更では、Fightの試合結果管理として以下を追加する予定。
-
--   `FightStatus` enum
--   `FightMethod` enum
--   `Fight.status`
--   `Fight.winnerId`
--   `Fight.method`
--   `Fight.winner` relation
--   `Fighter`側の逆向きrelation
-
-変更後は以下の順で確認する。
-
-1.  `schema.prisma`変更
-2.  `npx prisma validate`
-3.  Migration
-4.  Prisma Client再生成
-5.  Prisma Studioでカラム確認
+Migration失敗、整合性不一致、検証不能の場合は切り替えない。失敗したコピーには部分DDLや未完了のMigration記録が残ることがある。原因を調査し、再試行が承認された場合は保全した原本から新しい作業コピーを作成する。

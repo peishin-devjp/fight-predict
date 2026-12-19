@@ -1,3 +1,4 @@
+import Decimal from "decimal.js";
 import { calculateSupportRateDecimal } from "./calculateSupportRate";
 import { calculateDifficultyMultiplierDecimal } from "./difficultyMultiplier";
 import { calculateEarnedPointDecimal } from "./calculateEarnedPoint";
@@ -24,28 +25,25 @@ export type PredictionResult = {
   predictionId: number;
   fightId: number;
   result: "HIT" | "MISS" | "REFUND" | "VOID" | "NOT_SETTLED";
-  supportRate: number;
-  multiplier: number;
+  supportRate: number | null;
+  multiplier: number | null;
   earnedPoint: number | null;
 };
 
 export const calculatePredictionResult = (
   prediction: PredictionForResult,
   fight: FightForResult,
-  fightPredictions: PredictionForSupportRate[]
+  fightPredictions: PredictionForSupportRate[],
+  fixed?: { supportRate: number; multiplierHundredths: number } | null
 ): PredictionResult => {
-  // 予想人数から支持率を計算
-  const supportRateDecimal = calculateSupportRateDecimal(
-    fightPredictions,
-    prediction.predictedWinnerId
-  );
-
-  const supportRate = supportRateDecimal.toNumber();
-
-  // 支持率から難易度倍率を計算
-  const multiplierDecimal =
-    calculateDifficultyMultiplierDecimal(supportRateDecimal);
-  const multiplier = multiplierDecimal.toNumber();
+  const legacyRate = fixed === undefined
+    ? calculateSupportRateDecimal(fightPredictions, prediction.predictedWinnerId)
+    : null;
+  const supportRate = legacyRate?.toNumber() ?? fixed?.supportRate ?? null;
+  const multiplierDecimal = legacyRate !== null
+    ? calculateDifficultyMultiplierDecimal(legacyRate)
+    : fixed ? new Decimal(fixed.multiplierHundredths).div(100) : null;
+  const multiplier = multiplierDecimal?.toNumber() ?? null;
 
   let result: PredictionResult["result"];
   let earnedPoint: number | null;
@@ -53,8 +51,8 @@ export const calculatePredictionResult = (
   switch (fight.status) {
     case "finished":
       if (prediction.predictedWinnerId === fight.winnerId) {
-        result = "HIT";
-        earnedPoint = calculateEarnedPointDecimal(
+        result = multiplierDecimal === null ? "NOT_SETTLED" : "HIT";
+        earnedPoint = multiplierDecimal === null ? null : calculateEarnedPointDecimal(
           prediction.point,
           multiplierDecimal
         ).toNumber();
