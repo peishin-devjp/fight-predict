@@ -1,20 +1,35 @@
+import type { OddsStatus } from "./PredictionForm";
+
+const oddsLabels: Record<OddsStatus, string> = {
+  legacy: "予想倍率",
+  provisional: "暫定倍率",
+  finalized: "確定倍率",
+  pending: "倍率確定処理中",
+  excluded: "倍率対象外",
+  error: "倍率取得異常",
+};
+
 type MatchCardProps = {
+  fightId: number;
+  oddsStatus: OddsStatus;
   matchCard: string;  //試合順(第〇試合)
   playerName1: string;  //選手1の名前
   playerName2: string;  //選手2の名前
   playerId1: number;  //選手1のID
-  playerId2: number;  //選手2のID
-  odds1: number;  //選手1のオッズ
-  odds2: number;  //選手2のオッズ
+  playerId2: number | null;  //選手2のID
+  odds1: number | null;  //選手1のオッズ
+  odds2: number | null;  //選手2のオッズ
   selectedWinnerId?: number;  //選択された勝者のID
   point?: number | "";  //配分ポイント
   disabled?: boolean;
 
-  onPointChange: (matchCard: string, point: number | "") => void;  //配分ポイントの変更を通知するコールバック関数
-  onWinnerChange: (matchCard: string, winnerId: number) => void;  //勝者の変更を通知するコールバック関数
+  onPointChange: (fightId: number, point: number | "") => void;  //配分ポイントの変更を通知するコールバック関数
+  onWinnerChange: (fightId: number, winnerId: number) => void;  //勝者の変更を通知するコールバック関数
 };
 
 export default function MatchCard({
+  fightId,
+  oddsStatus,
   matchCard,
   playerName1,
   playerName2,
@@ -35,16 +50,16 @@ export default function MatchCard({
       <label className="flex items-start mt-1">
         <input
           type="radio"
-          name={matchCard}
+          name={`fight-${fightId}`}
           className="mt-1"
           checked={selectedWinnerId === playerId1}
           disabled={disabled}
-          onChange={() => onWinnerChange(matchCard, playerId1)}
+          onChange={() => onWinnerChange(fightId, playerId1)}
         />
         <div className="ml-2">
           <p className="font-bold">{playerName1}</p>
           <p className="px-2">
-            予想倍率：{odds1.toFixed(2)}
+            {oddsLabels[oddsStatus]}{odds1 !== null && oddsStatus !== "pending" ? `：${odds1.toFixed(2)}` : ""}
           </p>
         </div>
       </label>
@@ -54,16 +69,16 @@ export default function MatchCard({
       <label className="flex items-start mt-1 my-10">
         <input
           type="radio"
-          name={matchCard}
+          name={`fight-${fightId}`}
           className="mt-1"
           checked={selectedWinnerId === playerId2}
           disabled={disabled}
-          onChange={() => onWinnerChange(matchCard, playerId2)}
+          onChange={() => { if (playerId2 !== null) onWinnerChange(fightId, playerId2); }}
         />
         <div className="ml-2">
           <p className="font-bold">{playerName2}</p>
           <p className="px-2">
-            予想倍率：{odds2.toFixed(2)}
+            {oddsLabels[oddsStatus]}{odds2 !== null && oddsStatus !== "pending" ? `：${odds2.toFixed(2)}` : ""}
           </p>
         </div>
       </label>
@@ -80,7 +95,7 @@ export default function MatchCard({
           onChange={(e) => {
             const value = e.target.value;
             onPointChange(
-              matchCard, 
+              fightId,
               value === "" ? "" : Number(value)
             );
           }}

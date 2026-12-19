@@ -1,4 +1,4 @@
-import PredictionForm from "@/components/PredictionForm";
+import PredictionForm, { type Match } from "@/components/PredictionForm";
 import { notFound } from "next/navigation";
 import { formatDate } from "@/lib/formatDate";
 import { apiUrl } from "@/lib/api";
@@ -9,23 +9,14 @@ type MatchPageProps = {
   }>;
 };
 
-type EventMatch = {
-  id: number;
-  matchCard: string;
-  playerName1: string;
-  playerName2: string;
-  playerId1: number;
-  playerId2: number;
-  odds1: number;
-  odds2: number;
-};
-
 type EventDetail = {
   id: number;
   name: string;
   date: string;
   deadline: string;
-  matches: EventMatch[];
+  matches: Match[];
+  oddsManaged: boolean;
+  oddsFinalizedAt: string | null;
 };
 
 function isEventDetail(data: unknown): data is EventDetail {
@@ -45,9 +36,9 @@ function isEventDetail(data: unknown): data is EventDetail {
       (match: unknown) =>
         match !== null &&
         typeof match === "object" &&
-        typeof (match as EventMatch).id === "number" &&
-        typeof (match as EventMatch).matchCard === "string" &&
-        typeof (match as EventMatch).playerId1 === "number"
+        typeof (match as Match).id === "number" &&
+        typeof (match as Match).matchCard === "string" &&
+        typeof (match as Match).playerId1 === "number"
     )
   );
 }
@@ -140,6 +131,8 @@ export default async function MatchPage({
           eventId={event.id}
           matches={event.matches}
           deadline={event.deadline}
+          oddsManaged={event.oddsManaged}
+          oddsFinalizedAt={event.oddsFinalizedAt}
         />
       )}
     </div>

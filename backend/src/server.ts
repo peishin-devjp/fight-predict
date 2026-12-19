@@ -1,3 +1,5 @@
+import { disconnectPredictionClient } from "./services/predictionTransaction";
+import { startOddsScheduler } from "./services/oddsService";
 import type { Server } from "node:http";
 import app from "./app";
 import prisma from "./lib/prisma";
@@ -12,6 +14,7 @@ const SHUTDOWN_TIMEOUT_MS = 10_000;
 
 let server: Server | undefined;
 let backupScheduler: BackupScheduler | undefined;
+let stopOddsScheduler: (() => void) | undefined;
 let shuttingDown = false;
 
 async function shutdown(signal: NodeJS.Signals): Promise<void> {
@@ -31,6 +34,7 @@ async function shutdown(signal: NodeJS.Signals): Promise<void> {
 
   try {
     backupScheduler?.stop();
+    stopOddsScheduler?.();
 
     if (server) {
       await new Promise<void>((resolve, reject) => {
@@ -45,7 +49,7 @@ async function shutdown(signal: NodeJS.Signals): Promise<void> {
       });
     }
 
-    await prisma.$disconnect();
+    await Promise.all([prisma.$disconnect(), disconnectPredictionClient()]);
     console.log("Graceful shutdown completed.");
     process.exitCode = 0;
   } catch {
@@ -58,6 +62,7 @@ async function main(): Promise<void> {
   const port = getPort();
 
   await verifyStartup();
+  stopOddsScheduler = startOddsScheduler();
 
   server = app.listen(port, "0.0.0.0", () => {
     console.log(`Server is listening on port ${port}.`);
@@ -94,7 +99,7 @@ main().catch(async () => {
   console.error("Server startup failed.");
 
   try {
-    await prisma.$disconnect();
+    await Promise.all([prisma.$disconnect(), disconnectPredictionClient()]);
   } catch {
     console.error("Database disconnect after startup failure failed.");
   }

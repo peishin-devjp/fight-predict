@@ -7,15 +7,19 @@ import { apiUrl } from "@/lib/api";
 const MAX_EVENT_POINTS = 100;
 const MAX_FIGHT_POINTS = 50;
 
-type Match = {
+export type OddsStatus = "legacy" | "provisional" | "finalized" | "pending" | "excluded" | "error";
+
+export type Match = {
   id: number;
   matchCard: string;
   playerName1: string;
   playerName2: string;
   playerId1: number;
-  playerId2: number;
-  odds1: number;
-  odds2: number;
+  playerId2: number | null;
+  odds1: number | null;
+  odds2: number | null;
+  oddsStatus: OddsStatus;
+  predictionAllowed: boolean;
 };
 
 type Prediction = {
@@ -35,6 +39,8 @@ type PredictionFormProps = {
   eventId: string | number;
   matches: Match[];
   deadline: string;
+  oddsManaged: boolean;
+  oddsFinalizedAt: string | null;
 };
 
 function buildPredictionState(
@@ -57,8 +63,8 @@ function buildPredictionState(
       continue;
     }
 
-    points[match.matchCard] = prediction.point;
-    winners[match.matchCard] = prediction.predictedWinnerId;
+    points[match.id] = prediction.point;
+    winners[match.id] = prediction.predictedWinnerId;
   }
 
   const total = Object.values(points).reduce<number>(
@@ -77,12 +83,78 @@ export default function PredictionForm({
   eventId,
   matches,
   deadline,
+  oddsManaged,
+  oddsFinalizedAt,
 }: PredictionFormProps) {
   const [loadStatus, setLoadStatus] =
     useState<PredictionLoadStatus>("loading");
 
-  const [remainingPoint, setRemainingPoint] =
-    useState(MAX_EVENT_POINTS);
+  const [refreshedMatches, setRefreshedMatches] = useState<Match[] | null>(null);
+  const [oddsFetchFailed, setOddsFetchFailed] = useState(false);
+  const currentMatches = refreshedMatches ?? matches;
+
+  useEffect(() => {
+    if (!oddsManaged || oddsFinalizedAt) return;
+    const controller = new AbortController();
+    let timer: number;
+    let pending = false;
+    let finalized = false;
+    const reload = async () => {
+      if (pending || finalized || controller.signal.aborted) return;
+      pending = true;
+      try {
+        const response = await fetch(apiUrl(`/events/${eventId}`), {
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (!response.ok) throw new Error("Odds request failed");
+        const event = await response.json();
+        if (String(event.id) !== String(eventId) || !Array.isArray(event.matches) ||
+            !event.matches.every((match: Match) =>
+              Number.isSafeInteger(match?.id) && typeof match.matchCard === "string" &&
+              typeof match.predictionAllowed === "boolean" &&
+              ["provisional", "finalized", "pending", "excluded", "error"].includes(match.oddsStatus) &&
+              [match.odds1, match.odds2].every((odd) =>
+                match.oddsStatus === "provisional" || match.oddsStatus === "finalized"
+                  ? typeof odd === "number" && odd >= 1.05 && odd <= 4.5
+                  : odd === null
+              )
+            )) throw new Error("Invalid odds response");
+        if (controller.signal.aborted) return;
+        setRefreshedMatches(event.matches);
+        setOddsFetchFailed(false);
+        finalized = typeof event.oddsFinalizedAt === "string";
+      } catch {
+        if (controller.signal.aborted) return;
+        setOddsFetchFailed(true);
+      } finally {
+        pending = false;
+        if (!controller.signal.aborted && !finalized && Date.now() >= new Date(deadline).getTime()) {
+          window.clearTimeout(timer);
+          timer = window.setTimeout(() => void reload(), 30_000);
+        }
+      }
+    };
+    const untilDeadline = Math.max(0, new Date(deadline).getTime() - Date.now());
+    const scheduleDeadline = () => {
+      const remaining = new Date(deadline).getTime() - Date.now();
+      if (remaining > 0) {
+        timer = window.setTimeout(scheduleDeadline, Math.min(remaining, 2_147_483_647));
+      } else {
+        void reload();
+      }
+    };
+    timer = window.setTimeout(scheduleDeadline, Math.min(untilDeadline, 2_147_483_647));
+    const refreshOnFocus = () => {
+      if (Date.now() < new Date(deadline).getTime()) void reload();
+    };
+    window.addEventListener("focus", refreshOnFocus);
+    return () => {
+      controller.abort();
+      window.removeEventListener("focus", refreshOnFocus);
+      window.clearTimeout(timer);
+    };
+  }, [deadline, eventId, oddsManaged, oddsFinalizedAt]);
 
   const [saveMessage, setSaveMessage] = useState("");
   const messageTimerRef = useRef<number | null>(null);
@@ -91,6 +163,11 @@ export default function PredictionForm({
 
   const [points, setPoints] =
     useState<Record<string, number | "">>({});
+
+  const remainingPoint = MAX_EVENT_POINTS - currentMatches.reduce(
+    (sum, match) => sum + Number(points[match.id] || 0),
+    0
+  );
 
   const [winners, setWinners] =
     useState<Record<string, number>>({});
@@ -196,7 +273,6 @@ export default function PredictionForm({
         setSavedPredictions(result as Prediction[]);
         setPoints(loaded.points);
         setWinners(loaded.winners);
-        setRemainingPoint(loaded.remainingPoint);
         setLoadStatus("ready");
       } catch (error) {
         console.error("Error loading predictions:", error);
@@ -253,7 +329,7 @@ export default function PredictionForm({
   };
 
   const handlePointChange = (
-    matchCard: string,
+    fightId: number,
     point: number | ""
   ) => {
     if (
@@ -266,21 +342,16 @@ export default function PredictionForm({
 
     const newPoints = {
       ...points,
-      [matchCard]: point,
+      [fightId]: point,
     };
 
     setPoints(newPoints);
 
-    const total = Object.values(newPoints).reduce<number>(
-      (sum, value) => sum + Number(value || 0),
-      0
-    );
 
-    setRemainingPoint(MAX_EVENT_POINTS - total);
   };
 
   const handleWinnerChange = (
-    matchCard: string,
+    fightId: number,
     winnerId: number
   ) => {
     if (
@@ -293,7 +364,7 @@ export default function PredictionForm({
 
     const newWinners = {
       ...winners,
-      [matchCard]: winnerId,
+      [fightId]: winnerId,
     };
 
     setWinners(newWinners);
@@ -335,10 +406,11 @@ export default function PredictionForm({
     }
 
     try {
-      const predictions = matches
+      const predictions = currentMatches
         .filter((match) => {
-          const winnerId = winners[match.matchCard];
-          const point = points[match.matchCard];
+          if (!match.predictionAllowed) return false;
+          const winnerId = winners[match.id];
+          const point = points[match.id];
 
           return (
             winnerId !== undefined &&
@@ -348,8 +420,8 @@ export default function PredictionForm({
         })
         .map((match) => ({
           fightId: match.id,
-          predictedWinnerId: winners[match.matchCard],
-          point: Number(points[match.matchCard]),
+          predictedWinnerId: winners[match.id],
+          point: Number(points[match.id]),
         }));
 
       if (predictions.length === 0) {
@@ -426,6 +498,14 @@ export default function PredictionForm({
           "予想締切を過ぎたため、予想は保存されませんでした。",
           true
         );
+      } else if (
+        response.status === 503 &&
+        typeof result === "object" &&
+        result !== null &&
+        "code" in result &&
+        result.code === "PREDICTION_DATABASE_BUSY"
+      ) {
+        showMessage("保存先が混み合っています。入力を保持したまま、少し待ってから再度保存してください。", true);
       } else {
         showMessage("予想の保存に失敗しました。");
       }
@@ -490,21 +570,23 @@ export default function PredictionForm({
         </div>
       )}
 
-      {matches.map((match) => (
+      {currentMatches.map((match) => (
         <MatchCard
-          key={match.matchCard}
+          key={match.id}
+          fightId={match.id}
           matchCard={match.matchCard}
           playerName1={match.playerName1}
           playerName2={match.playerName2}
           playerId1={match.playerId1}
           playerId2={match.playerId2}
-          odds1={match.odds1}
-          odds2={match.odds2}
-          selectedWinnerId={canViewPredictions ? displayWinners[match.matchCard] : undefined}
-          point={canViewPredictions ? displayPoints[match.matchCard] : undefined}
+          odds1={oddsFetchFailed ? null : match.odds1}
+          odds2={oddsFetchFailed ? null : match.odds2}
+          oddsStatus={oddsFetchFailed ? "error" : isPredictionClosed && match.oddsStatus === "provisional" ? "pending" : match.oddsStatus}
+          selectedWinnerId={canViewPredictions ? displayWinners[match.id] : undefined}
+          point={canViewPredictions ? displayPoints[match.id] : undefined}
           onPointChange={handlePointChange}
           onWinnerChange={handleWinnerChange}
-          disabled={!canPredict}
+          disabled={!canPredict || !match.predictionAllowed}
         />
       ))}
 
