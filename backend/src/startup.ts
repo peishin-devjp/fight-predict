@@ -9,6 +9,7 @@ const REQUIRED_TABLES = [
   "User",
   "Event",
   "Fight",
+  "FightOdds",
   "Fighter",
   "Session",
   "EmailVerificationToken",
