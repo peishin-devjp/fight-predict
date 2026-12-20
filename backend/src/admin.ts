@@ -1,9 +1,9 @@
-import { PrismaClient } from "@prisma/client";
+import { databaseNow, initializeLockedFightOdds, lockEvent, refreshEventOdds, updateLockedOdds, oddsEligible, validOdds } from "./services/oddsService";
+import prisma from "./lib/prisma";
 import * as readline from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
 import { normalizeEmail } from "./utils/normalizeEmail";
 
-const prisma = new PrismaClient();
 
 const rl = readline.createInterface({
   input,
@@ -237,6 +237,7 @@ const createEvent = async (): Promise<void> => {
         name,
         date,
         deadline,
+        oddsManaged: true,
       },
     });
 
@@ -417,6 +418,7 @@ const editEvent = async (): Promise<void> => {
 
   try {
     await prisma.$transaction(async (tx) => {
+      await lockEvent(tx, snapshot.id);
       const latestEvent = await tx.event.findUnique({
         where: {
           id: snapshot.id,
@@ -998,16 +1000,25 @@ const createFight = async (): Promise<void> => {
   if (!(await confirmWrite())) return;
 
   try {
-    const fight = await prisma.fight.create({
-      data: {
-        eventId: event.id,
-        fighter1Id: fighter1.id,
-        fighter2Id: fighter2?.id ?? null,
-        fightOrder,
-        status: "scheduled",
-        winnerId: null,
-        method: null,
-      },
+    const fight = await prisma.$transaction(async (tx) => {
+      await lockEvent(tx, event.id);
+      const latest = await tx.event.findUniqueOrThrow({ where: { id: event.id } });
+      if (latest.oddsManaged && (latest.oddsFinalizedAt || await databaseNow(tx) >= latest.deadline)) {
+        throw new Error("Prediction deadline has passed");
+      }
+      const created = await tx.fight.create({
+        data: {
+          eventId: event.id,
+          fighter1Id: fighter1.id,
+          fighter2Id: fighter2?.id ?? null,
+          fightOrder,
+          status: "scheduled",
+          winnerId: null,
+          method: null,
+        },
+      });
+      await initializeLockedFightOdds(tx, latest, created);
+      return created;
     });
     console.log(`Fight created successfully. ID: ${fight.id}`);
   } catch (error) {
@@ -1189,6 +1200,11 @@ const editFight = async (): Promise<void> => {
 
   try {
     await prisma.$transaction(async (tx) => {
+      await lockEvent(tx, snapshot.eventId);
+      const event = await tx.event.findUniqueOrThrow({ where: { id: snapshot.eventId } });
+      if (event.oddsManaged && (event.oddsFinalizedAt || await databaseNow(tx) >= event.deadline)) {
+        throw new Error("Prediction deadline has passed");
+      }
       /*
        * Re-read the Fight inside the transaction so a stale
        * confirmation screen cannot silently overwrite a newer state.
@@ -1255,6 +1271,17 @@ const editFight = async (): Promise<void> => {
 
       if (result.count !== 1) {
         throw new Error("EDIT_FIGHT_CONCURRENT_CHANGE");
+      }
+      if (event.oddsManaged) {
+        const odds = await tx.fightOdds.findUnique({ where: { fightId: latestFight.id } });
+        // A confirmed card edit with no predictions supersedes only its own valid provisional row.
+        const superseded = validOdds(latestFight, odds);
+        if (superseded) await tx.fightOdds.delete({ where: { fightId: latestFight.id } });
+        if (!odds || superseded) {
+          await initializeLockedFightOdds(tx, event, {
+            ...latestFight, fighter1Id: newFighter1.id, fighter2Id: newFighter2?.id ?? null,
+          });
+        }
       }
     });
 
@@ -1404,6 +1431,11 @@ const cancelFight = async (): Promise<void> => {
 
   try {
     await prisma.$transaction(async (tx) => {
+      await lockEvent(tx, snapshot.eventId);
+      const event = await tx.event.findUniqueOrThrow({ where: { id: snapshot.eventId } });
+      const now = await databaseNow(tx);
+      if (now >= event.deadline) await updateLockedOdds(tx, event, now);
+
       const latestFight = await tx.fight.findUnique({
         where: { id: snapshot.id },
       });
@@ -1690,6 +1722,7 @@ const replaceFight = async (): Promise<void> => {
 
   try {
     const result = await prisma.$transaction(async (tx) => {
+      await lockEvent(tx, fight.eventId);
       const latestFight = await tx.fight.findUnique({
         where: { id: fight.id },
       });
@@ -1748,7 +1781,7 @@ const replaceFight = async (): Promise<void> => {
         throw new Error("REPLACE_IDENTICAL_CARD");
       }
 
-      const transactionNow = new Date();
+      const transactionNow = await databaseNow(tx);
 
       if (
         transactionNow >= latestEvent.date &&
@@ -1761,6 +1794,10 @@ const replaceFight = async (): Promise<void> => {
         transactionNow < latestEvent.deadline
           ? "REPLACED_BEFORE_DEADLINE"
           : "REPLACED_AFTER_DEADLINE";
+
+      if (cancelReason === "REPLACED_AFTER_DEADLINE") {
+        await updateLockedOdds(tx, latestEvent, transactionNow);
+      }
 
       const inheritedFightOrder = latestFight.fightOrder;
 
@@ -1781,12 +1818,17 @@ const replaceFight = async (): Promise<void> => {
           fighter1Id: latestNewFighter1.id,
           fighter2Id: latestNewFighter2?.id ?? null,
           fightOrder: inheritedFightOrder,
+          oddsExcluded: latestEvent.oddsManaged && cancelReason === "REPLACED_AFTER_DEADLINE",
           status: "scheduled",
           cancelReason: null,
           winnerId: null,
           method: null,
         },
       });
+
+      if (cancelReason === "REPLACED_BEFORE_DEADLINE") {
+        await initializeLockedFightOdds(tx, latestEvent, newFight);
+      }
 
       return {
         oldFightId: latestFight.id,
@@ -2664,6 +2706,7 @@ const showMainMenu = async (): Promise<void> => {
     console.log("3. Fight");
     console.log("4. Initial Admin Setup");
     console.log("5. Exit");
+    console.log("6. Odds status / retry");
     console.log("");
 
     const choice = (await rl.question("Select: ")).trim();
@@ -2688,12 +2731,44 @@ const showMainMenu = async (): Promise<void> => {
       case "5":
         return;
 
+      case "6":
+        await showOddsStatus();
+        break;
+
       default:
         console.log("Invalid selection.");
         break;
     }
   }
 };
+
+async function showOddsStatus() {
+  const eventId = parsePositiveInteger((await rl.question("Event ID: ")).trim());
+  if (!eventId) return;
+  const event = await prisma.event.findUnique({
+    where: { id: eventId },
+    include: { fights: { include: { odds: true } } },
+  });
+  if (!event) {
+    console.log("Event not found.");
+    return;
+  }
+  if (!event.oddsManaged) {
+    console.log("Legacy event.");
+    return;
+  }
+  const missing = event.fights.filter((fight) => oddsEligible(fight) && !validOdds(fight, fight.odds, event.oddsFinalizedAt));
+  console.log({ eventId, updatedAt: event.oddsUpdatedAt, finalizedAt: event.oddsFinalizedAt, missingFightIds: missing.map((fight) => fight.id) });
+  if (!event.oddsFinalizedAt && await confirmWrite()) {
+    try {
+      await refreshEventOdds(eventId);
+      const latest = await prisma.event.findUniqueOrThrow({ where: { id: eventId } });
+      console.log({ eventId, updatedAt: latest.oddsUpdatedAt, finalizedAt: latest.oddsFinalizedAt });
+    } catch {
+      console.log("Odds processing failed. The scheduler will retry.");
+    }
+  }
+}
 
 const main = async (): Promise<void> => {
   console.log("");

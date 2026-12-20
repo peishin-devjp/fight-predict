@@ -11,6 +11,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { apiUrl } from "@/lib/api";
 
 type VerificationStatus =
   | "verifying"
@@ -25,36 +26,22 @@ function VerifyEmailContent() {
   const isVerified =
     searchParams.get("verified") === "1";
 
-  const [status, setStatus] =
-    useState<VerificationStatus>(
-      isVerified ? "success" : "verifying"
-    );
+  const [result, setResult] = useState<"success" | "error" | null>(null);
+  const status: VerificationStatus = isVerified
+    ? "success"
+    : token ? result ?? "verifying" : "error";
 
   const hasRequested = useRef(false);
 
   useEffect(() => {
-    // 確認完了後のreloadではAPIを再実行しない
-    if (isVerified) {
-      setStatus("success");
-      return;
-    }
-
-    // 同一mount中の重複API実行を防止
-    if (hasRequested.current) {
-      return;
-    }
-
+    // 確認済みURL、トークン欠落、StrictModeでのeffect再実行を除外する。
+    if (isVerified || !token || hasRequested.current) return;
     hasRequested.current = true;
-
-    if (!token) {
-      setStatus("error");
-      return;
-    }
 
     const verifyEmail = async () => {
       try {
         const response = await fetch(
-          "http://localhost:3001/auth/verify-email",
+          apiUrl("/auth/verify-email"),
           {
             method: "POST",
             headers: {
@@ -68,11 +55,11 @@ function VerifyEmailContent() {
         );
 
         if (!response.ok) {
-          setStatus("error");
+          setResult("error");
           return;
         }
 
-        setStatus("success");
+        setResult("success");
 
         // 確認成功後はURLからraw Tokenを除去
         router.replace(
@@ -84,7 +71,7 @@ function VerifyEmailContent() {
           error
         );
 
-        setStatus("error");
+        setResult("error");
       }
     };
 
