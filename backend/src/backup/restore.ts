@@ -18,6 +18,7 @@ const REQUIRED_TABLES = [
   "Event",
   "Fighter",
   "Fight",
+  "FightOdds",
   "Prediction",
   "Session",
   "EmailVerificationToken",

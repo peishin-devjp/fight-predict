@@ -13,10 +13,8 @@ function getBackendUrl(): string {
     return DEFAULT_BACKEND_URL;
   }
 
-  let parsedUrl: URL;
-
   try {
-    parsedUrl = new URL(configuredUrl);
+    new URL(configuredUrl);
   } catch {
     throw new Error(
       "BACKEND_INTERNAL_URL must be a valid URL.",

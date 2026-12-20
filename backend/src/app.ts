@@ -20,6 +20,7 @@ import {
   forgotPasswordRateLimiter,
   loginRateLimiter,
   registerRateLimiter,
+  requireAuthProxy,
   resetPasswordRateLimiter,
   verificationResendHourRateLimiter,
   verificationResendMinuteRateLimiter,
@@ -88,7 +89,7 @@ app.use(validateOrigin);
 // ==============================
 // User registration
 // ==============================
-app.post("/auth/register", registerRateLimiter, async (req, res) => {
+app.post("/auth/register", requireAuthProxy, registerRateLimiter, async (req, res) => {
   const { name, email, password } = req.body;
 
   // 入力値を検証
@@ -293,6 +294,7 @@ app.post("/auth/verify-email", async (req, res) => {
 // ==============================
 app.post(
   "/auth/forgot-password",
+  requireAuthProxy,
   forgotPasswordRateLimiter,
   async (req, res) => {
     try {
@@ -366,6 +368,7 @@ app.post(
 // ==============================
 app.post(
   "/auth/reset-password",
+  requireAuthProxy,
   resetPasswordRateLimiter,
   async (req, res) => {
     try {
@@ -447,7 +450,7 @@ app.post(
 // ==============================
 // User login
 // ==============================
-app.post("/auth/login", loginRateLimiter, async (req, res) => {
+app.post("/auth/login", requireAuthProxy, loginRateLimiter, async (req, res) => {
   const { email, password } = req.body;
 
   // 入力値を検証
@@ -577,6 +580,7 @@ app.get("/auth/me", requireAuth, async (_req, res) => {
 // ==============================
 app.post(
   "/auth/resend-verification",
+  requireAuthProxy,
   verificationResendMinuteRateLimiter,
   verificationResendHourRateLimiter,
   async (req, res) => {

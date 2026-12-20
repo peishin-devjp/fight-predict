@@ -29,5 +29,10 @@
     "@types/phc__format": "^1.0.1",
     "ts-node": "^10.9.2",
     "typescript": "^5.9.3"
+  },
+  "overrides": {
+    "@prisma/config@6.19.3": {
+      "effect": "3.22.1"
+    }
   }
 }

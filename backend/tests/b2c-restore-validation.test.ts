@@ -40,6 +40,28 @@ async function testValidBackup(): Promise<void> {
   assert.ok(result.migrations.length > 0);
 }
 
+async function testMissingFightOddsRejected(): Promise<void> {
+  const missingPath = `${databasePath}.missing-fight-odds`;
+  await copyFile(databasePath, missingPath);
+  try {
+    const database = new DatabaseSync(missingPath);
+    try {
+      database.exec('DROP TABLE "FightOdds"');
+    } finally {
+      database.close();
+    }
+
+    const { size } = await stat(missingPath);
+    const sha256 = await calculateSha256(missingPath);
+    await assert.rejects(
+      () => validateDownloadedBackup(missingPath, sha256, size, migrationsDirectory),
+      /FightOdds/,
+    );
+  } finally {
+    await rm(missingPath, { force: true });
+  }
+}
+
 async function testWrongSizeRejected(): Promise<void> {
   const fileStat = await stat(databasePath);
   const sha256 = await calculateSha256(databasePath);
@@ -298,6 +320,10 @@ async function main(): Promise<void> {
         id TEXT PRIMARY KEY
       );
 
+      CREATE TABLE "FightOdds" (
+        fightId INTEGER PRIMARY KEY
+      );
+
       CREATE TABLE "Prediction" (
         id TEXT PRIMARY KEY
       );
@@ -354,6 +380,7 @@ async function main(): Promise<void> {
 
   try {
     await testValidBackup();
+    await testMissingFightOddsRejected();
     await testWrongSizeRejected();
     await testWrongShaRejected();
     await testWorkingCopyCleanup();

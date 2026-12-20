@@ -1,6 +1,24 @@
+import { isIP } from "node:net";
 import { NextRequest, NextResponse } from "next/server";
 
 const DEFAULT_BACKEND_URL = "http://localhost:3001";
+
+const PROXIED_AUTH_PATHS = new Set([
+  "auth/login",
+  "auth/register",
+  "auth/resend-verification",
+  "auth/forgot-password",
+  "auth/reset-password",
+]);
+
+function maySendAuthHeaders(base: URL, production: boolean): boolean {
+  if ((base.protocol !== "http:" && base.protocol !== "https:") ||
+      base.username || base.password || base.pathname !== "/" || base.search || base.hash) {
+    return false;
+  }
+  const internal = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.railway\.internal$/.test(base.hostname);
+  return internal || (!production && ["localhost", "127.0.0.1", "[::1]"].includes(base.hostname));
+}
 
 function getBackendBaseUrl(): string {
   const configuredUrl = process.env.BACKEND_INTERNAL_URL;
@@ -29,8 +47,8 @@ function getBackendBaseUrl(): string {
 function getBackendUrl(
   request: NextRequest,
   path: string[],
+  baseUrl: string,
 ): string {
-  const baseUrl = getBackendBaseUrl();
   const backendPath = path
     .map((segment) => encodeURIComponent(segment))
     .join("/");
@@ -60,6 +78,11 @@ async function proxyRequest(
     headers.set("origin", origin);
   }
 
+  const production = process.env.NODE_ENV === "production";
+  const protectedRequest = request.method === "POST" &&
+    PROXIED_AUTH_PATHS.has(path.join("/").replace(/\/$/, "").toLowerCase());
+  const secret = process.env.AUTH_PROXY_SHARED_SECRET;
+
   const hasBody =
     request.method !== "GET" && request.method !== "HEAD";
 
@@ -70,8 +93,29 @@ async function proxyRequest(
   let backendResponse: Response;
 
   try {
+    const baseUrl = getBackendBaseUrl();
+    if (protectedRequest && (production || secret)) {
+      if (!secret || !/^[A-Za-z0-9_-]{32,}$/.test(secret) ||
+          !maySendAuthHeaders(new URL(baseUrl), production)) {
+        return NextResponse.json(
+          { success: false, message: "Authentication service unavailable" },
+          { status: 503 },
+        );
+      }
+
+      const address = request.headers.get("x-real-ip");
+      if (!address || address.includes("%") || !isIP(address)) {
+        return NextResponse.json(
+          { success: false, message: "Invalid client address" },
+          { status: 403 },
+        );
+      }
+      headers.set("x-auth-proxy-secret", secret);
+      headers.set("x-auth-client-ip", address);
+    }
+
     backendResponse = await fetch(
-      getBackendUrl(request, path),
+      getBackendUrl(request, path, baseUrl),
       {
         method: request.method,
         headers,
